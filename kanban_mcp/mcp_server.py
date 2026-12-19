@@ -105,11 +105,12 @@ def import_flight(_: JSON) -> JSON:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     pending = [step for step in plan.get("steps", []) if step.get("status") not in {"done", "completed"}]
     board = load_board()
+    # Rhizome numbers steps from 1 in each new plan.
     existing = {
         card.metadata.get("flight_step")
         for cards in board.columns.values()
         for card in cards
-        if card.metadata.get("flight_step")
+        if card.metadata.get("flight_id") == fp_id
     }
     created = 0
     for step in pending:
@@ -121,7 +122,7 @@ def import_flight(_: JSON) -> JSON:
             title=step.get("title", f"Step {step_id}"),
             column=DEFAULT_COLUMNS[0],
             description=step.get("note", ""),
-            metadata={"flight_step": step_id, "flight_id": plan.get("id")},
+            metadata={"flight_step": step_id, "flight_id": fp_id},
         )
         board.add_card(card)
         created += 1
