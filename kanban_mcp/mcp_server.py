@@ -238,7 +238,7 @@ def tools_call(name: str, arguments: Optional[JSON]) -> JSON:
     return fn(arguments or {})
 
 
-def handle_request(request: JSON) -> JSON:
+def handle_request(request: JSON, *, initialized: bool = False) -> JSON:
     jsonrpc = request.get("jsonrpc")
     method = request.get("method")
     req_id = request.get("id")
@@ -246,14 +246,28 @@ def handle_request(request: JSON) -> JSON:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
     try:
         if method == "initialize":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"serverInfo": {"name": "kanban-mcp", "version": "0.1.0"}}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "kanban-mcp", "version": "0.1.0"},
+            }}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": tools_list()}
+            result = tools_list()
+            if initialized:
+                result = {"tools": [
+                    {"name": name, "description": meta["description"], "inputSchema": meta["parameters"]}
+                    for name, meta in result.items()
+                ]}
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
         if method == "tools/call":
             params = request.get("params") or {}
             name = params.get("name")
             arguments = params.get("arguments")
             result = tools_call(name, arguments)
+            if initialized:
+                result = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}}
     except ValueError as exc:
@@ -263,17 +277,27 @@ def handle_request(request: JSON) -> JSON:
 
 
 def main() -> None:
-    raw = sys.stdin.read() if not sys.stdin.isatty() else (sys.argv[1] if len(sys.argv) > 1 else "")
-    if not raw:
+    if sys.stdin.isatty() and len(sys.argv) < 2:
         sys.stderr.write("No JSON-RPC payload provided\n")
         sys.exit(1)
-    try:
-        request = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
-    else:
-        response = handle_request(request)
-    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+    # Rhizome sends one uninitialized request per process and expects raw results.
+    # MCP clients initialize once, then keep stdin open for subsequent requests.
+    initialized = False
+    for raw in ([sys.argv[1]] if sys.stdin.isatty() else sys.stdin):
+        try:
+            request = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+        else:
+            if not isinstance(request, dict):
+                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            elif "id" not in request:
+                continue  # Notifications never receive a response.
+            else:
+                response = handle_request(request, initialized=initialized)
+                if request.get("method") == "initialize" and "result" in response:
+                    initialized = True
+        print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
