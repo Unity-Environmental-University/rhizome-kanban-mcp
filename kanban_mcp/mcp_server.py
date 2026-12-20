@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .board import Board, Card, DEFAULT_COLUMNS
+from .board import Board, Card, DEFAULT_COLUMNS, board_lock
 from .hooks import run_hooks
 
 JSON = Dict[str, Any]
@@ -53,9 +53,9 @@ def add_card(params: JSON) -> JSON:
         links=params.get("links", []),
         metadata=params.get("metadata", {}),
     )
-    board = load_board()
-    board.ensure_columns([column])
-    board.add_card(card)
+    with board_lock(board_path()):
+        board = load_board()
+        board.add_card(card)
     run_hooks(repo_root(), "add_card", {"card": card.to_dict(), "board_path": str(board.path)})
     return {"card": card.to_dict()}
 
@@ -65,8 +65,9 @@ def move_card(params: JSON) -> JSON:
     column = params.get("column")
     if not card_id or not column:
         raise ValueError("Parameters card_id and column are required")
-    board = load_board()
-    card = board.move_card(card_id, column)
+    with board_lock(board_path()):
+        board = load_board()
+        card = board.move_card(card_id, column)
     run_hooks(repo_root(), "move_card", {"card": card.to_dict(), "board_path": str(board.path)})
     return {"card": card.to_dict()}
 
@@ -75,16 +76,18 @@ def complete_card(params: JSON) -> JSON:
     card_id = params.get("card_id")
     if not card_id:
         raise ValueError("Parameter card_id is required")
-    board = load_board()
-    card = board.complete_card(card_id)
+    with board_lock(board_path()):
+        board = load_board()
+        card = board.complete_card(card_id)
     run_hooks(repo_root(), "complete_card", {"card": card.to_dict(), "board_path": str(board.path)})
     return {"card": card.to_dict()}
 
 
 def prune_done(params: JSON) -> JSON:
     older_than = int(params.get("older_than_days", 14))
-    board = load_board()
-    pruned = board.prune_done(older_than)
+    with board_lock(board_path()):
+        board = load_board()
+        pruned = board.prune_done(older_than)
     if pruned:
         run_hooks(repo_root(), "prune_done", {"pruned": pruned, "board_path": str(board.path)})
     return {"pruned": pruned}
@@ -102,6 +105,14 @@ def import_flight(_: JSON) -> JSON:
     plan_path = active_path.parent / f"{fp_id}.json"
     if not plan_path.is_file():
         return {"message": "Flight plan file not found"}
+    with board_lock(board_path()):
+        created = _import_steps(plan_path, fp_id)
+    if created:
+        run_hooks(root, "import_flight", {"created": created, "board_path": str(board_path())})
+    return {"created": created}
+
+
+def _import_steps(plan_path: Path, fp_id: str) -> int:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     pending = [step for step in plan.get("steps", []) if step.get("status") not in {"done", "completed"}]
     board = load_board()
@@ -123,17 +134,18 @@ def import_flight(_: JSON) -> JSON:
             description=step.get("note", ""),
             metadata={"flight_step": step_id, "flight_id": plan.get("id")},
         )
-        board.add_card(card)
+        board.columns[DEFAULT_COLUMNS[0]].append(card)
         created += 1
     if created:
-        run_hooks(root, "import_flight", {"created": created, "board_path": str(board.path)})
-    return {"created": created}
+        board.save()
+    return created
 
 
 def sync_git(_: JSON) -> JSON:
     try:
         status = subprocess.run(
-            ["git", "status", "--porcelain"],
+            # The persistent synchronization file alone does not represent a user change.
+            ["git", "status", "--porcelain", "--", ":(top,exclude).rhizome/kanban/board.lock"],
             capture_output=True,
             text=True,
             check=False,
@@ -141,14 +153,23 @@ def sync_git(_: JSON) -> JSON:
     except Exception as exc:
         raise RuntimeError(f"git status failed: {exc}") from exc
     output = status.stdout.strip()
+    with board_lock(board_path()):
+        card = _update_git_card(output)
+    if not card:
+        run_hooks(repo_root(), "sync_git", {"message": "clean", "board_path": str(board_path())})
+        return {"message": "Workspace clean"}
+    run_hooks(repo_root(), "sync_git", {"card": card.to_dict(), "board_path": str(board_path())})
+    return {"card": card.to_dict()}
+
+
+def _update_git_card(output: str) -> Optional[Card]:
     board = load_board()
     metadata = {"git_status": True}
     backlog = board.columns.setdefault(DEFAULT_COLUMNS[0], [])
     backlog[:] = [card for card in backlog if card.metadata != metadata]
     if not output:
         board.save()
-        run_hooks(repo_root(), "sync_git", {"message": "clean", "board_path": str(board.path)})
-        return {"message": "Workspace clean"}
+        return None
     card = Card(
         id=str(uuid.uuid4()),
         title="Workspace dirty",
@@ -158,8 +179,7 @@ def sync_git(_: JSON) -> JSON:
         tags=["git"],
     )
     board.add_card(card)
-    run_hooks(repo_root(), "sync_git", {"card": card.to_dict(), "board_path": str(board.path)})
-    return {"card": card.to_dict()}
+    return card
 
 
 TOOLS = {

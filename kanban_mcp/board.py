@@ -3,13 +3,36 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from tempfile import NamedTemporaryFile
+from typing import Dict, Iterator, List, Optional
 
 DEFAULT_COLUMNS = ["Backlog", "In Progress", "Review", "Done"]
 TIMESTAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+@contextmanager
+def board_lock(path: Path) -> Iterator[None]:
+    """Serialize read-modify-write operations across clients of this board."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock on a stable file because a save replaces the JSON file.
+    # Closing the handle releases the lock, including when the process exits.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def utcnow() -> datetime:
@@ -54,6 +77,9 @@ class Board:
     columns: Dict[str, List[Card]]
     metadata: Dict[str, object]
 
+    def __post_init__(self) -> None:
+        self.path = self.path.resolve()
+
     @classmethod
     def load(cls, path: Path) -> "Board":
         if path.is_file():
@@ -76,7 +102,17 @@ class Board:
             "metadata": self.metadata,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Readers see the previous complete JSON until the new file is closed.
+        output = NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False)
+        pending = Path(output.name)
+        try:
+            with output:
+                json.dump(payload, output, ensure_ascii=False, indent=2)
+            if self.path.exists():
+                pending.chmod(self.path.stat().st_mode & 0o777)
+            pending.replace(self.path)
+        finally:
+            pending.unlink(missing_ok=True)
 
     def ensure_columns(self, names: List[str]) -> None:
         for name in names:
@@ -111,10 +147,11 @@ class Board:
         return card
 
     def complete_card(self, card_id: str) -> Card:
-        card = self.move_card(card_id, "Done")
+        card = self.find_card(card_id)
+        if not card:
+            raise ValueError(f"Card '{card_id}' not found")
         card.completed_at = timestamp()
-        self.save()
-        return card
+        return self.move_card(card_id, "Done")
 
     def prune_done(self, older_than_days: int) -> int:
         cutoff = utcnow() - timedelta(days=older_than_days)
