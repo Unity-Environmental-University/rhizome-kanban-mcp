@@ -18,6 +18,7 @@ TIMESTAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
 @contextmanager
 def board_lock(path: Path) -> Iterator[None]:
     """Serialize read-modify-write operations across clients of this board."""
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lock on a stable file because a save replaces the JSON file.
     # Closing the handle releases the lock, including when the process exits.
@@ -75,6 +76,9 @@ class Board:
     path: Path
     columns: Dict[str, List[Card]]
     metadata: Dict[str, object]
+
+    def __post_init__(self) -> None:
+        self.path = self.path.resolve()
 
     @classmethod
     def load(cls, path: Path) -> "Board":
